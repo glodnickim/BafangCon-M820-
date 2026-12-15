@@ -21,7 +21,6 @@ import com.test.bafangcon.canble.transport.CanBleTransport
 import com.test.bafangcon.canble.transport.TransportDetector
 import com.test.bafangcon.utils.AESUtils
 import java.io.BufferedWriter
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStreamWriter
 import java.nio.ByteBuffer
@@ -40,7 +39,10 @@ class BleRepository(private val context: Context) {
     private val bluetoothAdapter = bluetoothManager.adapter
     private val bluetoothLeScanner = bluetoothAdapter?.bluetoothLeScanner
 
-    private var currentGatt: BluetoothGatt? = null
+    private val aa55Receiver = Aa55Receiver<BluetoothGatt>(::parseCompleteFrame)
+    private var currentGatt: BluetoothGatt?
+        get() = aa55Receiver.session
+        set(gatt) { aa55Receiver.session = gatt }
     private var writeCharacteristic: BluetoothGattCharacteristic? = null // NUS RX Char
     private var notifyCharacteristic: BluetoothGattCharacteristic? = null // NUS TX Char
 
@@ -219,10 +221,6 @@ class BleRepository(private val context: Context) {
     private val rideLogLock = Any()
     private var lastRideTelemetryLogMs: Long = 0
 
-    // --- Fragmentation Buffering State ---
-    private var isAssemblingFragmentedFrame: Boolean = false
-    private val fragmentedFrameBuffer = ByteArrayOutputStream()
-    private var expectedFragmentedFrameLength: Int = 0 // Store expected total length
     private var negotiatedMtu: Int = 23
     private var pendingPersonalizedWrite: PendingPersonalizedWrite? = null
     private var lastWriteTimeMs: Long = 0
@@ -292,15 +290,15 @@ class BleRepository(private val context: Context) {
         // 8 to CRC | Payload Data           | 7+    | 44 50 ...
    // last 2 bytes  | CRC                    | 7+    | ...c4 e9
         //--------------------------------------------------------------------
-        private const val RSP_TOTAL_PAYLOAD_LEN_INDEX = 2
+        private const val RSP_TOTAL_PAYLOAD_LEN_INDEX = Aa55Receiver.LENGTH_INDEX
         private const val RSP_TYPE_INDEX = 3        // Command ID/Type from device
         private const val RSP_CMD_ECHO_INDEX = 4    // Often 0x11?
         private const val RSP_STATUS_INDEX = 5      // Often 0x04?
         private const val RSP_START_POS_INDEX = 6   // Start position for partial data
-        private const val RSP_PAYLOAD_START_INDEX = 7 // Index where actual data begins
+        private const val RSP_PAYLOAD_START_INDEX = Aa55Receiver.HEADER_SIZE
         private const val RSP_OP_REALTIME = 0x06       // op (data[5]) dla broadcastu telemetrii 0x06
-        private const val RSP_MIN_HEADER_SIZE = 7 // Minimum bytes needed to read up to payload start
-        private const val RSP_TRAILER_SIZE = 2 // Size after payload (CRC_L CRC_H FE)
+        private const val RSP_MIN_HEADER_SIZE = Aa55Receiver.HEADER_SIZE
+        private const val RSP_TRAILER_SIZE = Aa55Receiver.TRAILER_SIZE
 
         // --- Command IDs (Used as Byte 5 in SENT frame) ---
         const val CMD_ID_CONTROLLER: Byte = -0x5d // 0xA3
@@ -813,16 +811,16 @@ class BleRepository(private val context: Context) {
             }
         }
 
-        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) { handleCharacteristicChange(characteristic) }
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) { handleCharacteristicChange(gatt, characteristic) }
 
-        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) { handleCharacteristicChange(characteristic, value) }
-        private fun handleCharacteristicChange(characteristic: BluetoothGattCharacteristic, value: ByteArray? = null) {
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) { handleCharacteristicChange(gatt, characteristic, value) }
+        private fun handleCharacteristicChange(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray? = null) {
             val data = value ?: characteristic.value
             bleRawNotificationLogger.log(characteristic.uuid, data)
             _bleRawNotificationStats.value = bleRawNotificationLogger.snapshot()
             when (characteristic.uuid) {
                 BleConstants.UART_NOTIFY_UUID -> {
-                    if (data != null) { processBleNotificationData(data) }
+                    if (data != null) { processBleNotificationData(gatt, data) }
                     else { Log.w(TAG, "Received null data on ${characteristic.uuid}") }
                 }
                 TransportDetector.CAN_CONTROL_UUID -> {
@@ -1563,7 +1561,7 @@ class BleRepository(private val context: Context) {
     private fun clearCommandQueue() { writeTimeoutJob?.cancel(); synchronized(commandQueue) { commandQueue.clear() }; isWriting.set(false); Log.d(TAG, "Command queue cleared.") }
 
     // This function now directly processes the 55 AA ... FE frame
-    private fun processBleNotificationData(data: ByteArray) {
+    private fun processBleNotificationData(gatt: BluetoothGatt, data: ByteArray) {
         val rawHexString = data.toHexString()
         val msSinceWrite = System.currentTimeMillis() - lastWriteTimeMs
         if (msSinceWrite < 2000) {
@@ -1574,102 +1572,7 @@ class BleRepository(private val context: Context) {
             addLog("Raw BLE Notify: $rawHexString (size=${data.size})")
         }
 
-        // --- Frame Assembly Logic ---
-        if (data.isNotEmpty()) {
-            fragmentedFrameBuffer.write(data)
-            if (isAssemblingFragmentedFrame || fragmentedFrameBuffer.size() <= RSP_MIN_HEADER_SIZE) {
-                Log.d(TAG,"Fragment Assembly: Appended data (New Buffer Size: ${fragmentedFrameBuffer.size()})")
-            }
-        } else {
-            Log.d(TAG,"Fragment Assembly: Received empty notification.")
-            return
-        }
-
-        // Loop to process buffer content
-        while (true) {
-            val currentBufferBytes = fragmentedFrameBuffer.toByteArray()
-            val currentBufferSize = currentBufferBytes.size
-
-            if (!isAssemblingFragmentedFrame) {
-                // --- Try to start a new frame ---
-                if (currentBufferSize < RSP_MIN_HEADER_SIZE) { // Need header including StartPos
-                    if (currentBufferSize > 0)  Log.d(TAG,"Fragment Assembly: Buffer too short for header ($currentBufferSize bytes). Waiting...")
-                    break // Wait for more data
-                }
-
-                if (currentBufferBytes[0] == FRAME_START_BYTE_1 && currentBufferBytes[1] == FRAME_START_BYTE_2) {
-                    // Found start sequence 55 AA
-                    val declaredTotalPayloadLength = currentBufferBytes[RSP_TOTAL_PAYLOAD_LEN_INDEX].toInt() and 0xFF
-                    val rspType = currentBufferBytes[RSP_TYPE_INDEX]
-
-                    // Calculate expected total frame size based on DECLARED payload length
-                    // Total Frame Size = SOF(2) + DeclaredPayloadLen(1) + HeaderUntilPayload(4) + Payload(N) +Trailer(2)
-
-                    expectedFragmentedFrameLength = RSP_PAYLOAD_START_INDEX + declaredTotalPayloadLength + RSP_TRAILER_SIZE
-
-                    isAssemblingFragmentedFrame = true // Mark as assembling
-                    Log.d(TAG,"Fragment Assembly: START detected (Type=0x${rspType.toHexString()}, Declared Payload Len=$declaredTotalPayloadLength), Expecting Total Frame Length: $expectedFragmentedFrameLength (Buffer Size: $currentBufferSize)")
-                    // Fall through to check if length is already met
-
-                } else {
-                    // Discard invalid start byte
-                    Log.d(TAG,"Fragment Assembly: Discarding invalid byte at buffer start: 0x${currentBufferBytes[0].toHexString()}")
-                    val remainingInBuffer = currentBufferBytes.sliceArray(1 until currentBufferSize)
-                    fragmentedFrameBuffer.reset()
-                    if (remainingInBuffer.isNotEmpty()) { fragmentedFrameBuffer.write(remainingInBuffer); continue }
-                    else { break }
-                }
-            } // End if (!isAssemblingFragmentedFrame)
-
-            // --- Continue assembling or process complete frame ---
-            if (isAssemblingFragmentedFrame) {
-                if (expectedFragmentedFrameLength <= 0) {
-                    Log.d(TAG,"Fragment Assembly: Error - Assembling but expected length is unknown (<=0). Resetting.")
-                    resetFragmentedFrameState()
-                    fragmentedFrameBuffer.reset()
-                    break
-                }
-
-                if (currentBufferSize >= expectedFragmentedFrameLength) {
-                    // --- Received expected number of bytes (or more) ---
-                    val completeFrame = currentBufferBytes.sliceArray(0 until expectedFragmentedFrameLength)
-                    Log.d(TAG,"Fragment Assembly: Declared length ($expectedFragmentedFrameLength) reached. Processing frame.")
-
-                    // Process the complete frame
-                    parseCompleteFrame(completeFrame) // Parse based on extracted length
-
-                    // --- Handle leftover bytes ---
-                    val leftoverBytes = currentBufferBytes.sliceArray(expectedFragmentedFrameLength until currentBufferSize)
-                    resetFragmentedFrameState()
-                    fragmentedFrameBuffer.reset()
-                    if (leftoverBytes.isNotEmpty()) {
-                        Log.d(TAG,"Fragment Assembly: Found ${leftoverBytes.size} leftover bytes. Re-buffering.")
-                        fragmentedFrameBuffer.write(leftoverBytes)
-                        continue // Immediately process leftovers
-                    } else {
-                        Log.d(TAG,"Fragment Assembly: No leftover bytes.")
-                        break // Finished processing
-                    }
-                    // -----------------------------
-
-                } else {
-                    // Not enough data yet
-                    Log.d(TAG,"Fragment Assembly: Waiting for more data (Have $currentBufferSize/$expectedFragmentedFrameLength bytes)...")
-                    break // Exit loop, wait for next ble notification
-                }
-            } else {
-                break // Should not happen
-            }
-
-        } // End while(true)
-    }
-
-    // --- New function to reset fragmentation state ---
-    private fun resetFragmentedFrameState() {
-        isAssemblingFragmentedFrame = false
-        fragmentedFrameBuffer.reset()
-        expectedFragmentedFrameLength = 0 // Reset expected length
-        // Log.d(TAG, "Fragmentation state reset.") // Optional log
+        aa55Receiver.receive(gatt, data)
     }
 
 
