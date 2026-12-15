@@ -64,10 +64,42 @@ class Aa55ReceiverTest {
         assertArrayEquals(second, frames[1])
     }
 
+    @Test
+    fun resynchronizesAndRetainsTrailingFrameAtEverySplit() {
+        val nextFrame = frame(77)
+
+        for (size in listOf(0, 1, RealtimeInfo.MIN_PAYLOAD_SIZE, 255)) {
+            val firstFrame = frameWithPayload(ByteArray(size))
+            for (split in 1 until firstFrame.size) {
+                val frames = mutableListOf<ByteArray>()
+                val receiver = Aa55Receiver<Any> { frames.add(it) }
+                val session = Any()
+                val scenario = "payload $size, split $split"
+                receiver.session = session
+
+                receiver.receive(session, byteArrayOf(0x33, 0x55) + firstFrame.copyOf(split))
+                receiver.receive(session, byteArrayOf())
+                assertTrue(scenario, frames.isEmpty())
+
+                receiver.receive(session, firstFrame.copyOfRange(split, firstFrame.size) + nextFrame.copyOf(1))
+                assertEquals(scenario, 1, frames.size)
+                assertArrayEquals(scenario, firstFrame, frames.single())
+
+                receiver.receive(session, nextFrame.copyOfRange(1, nextFrame.size))
+                assertEquals(scenario, 2, frames.size)
+                assertArrayEquals(scenario, nextFrame, frames.last())
+            }
+        }
+    }
+
     private fun frame(soc: Int): ByteArray {
         // BleRepository.parseCompleteFrame defines the response header and inverted sum.
         // RealtimeInfo reads state of charge at payload index 7.
         val payload = ByteArray(RealtimeInfo.MIN_PAYLOAD_SIZE).apply { this[7] = soc.toByte() }
+        return frameWithPayload(payload)
+    }
+
+    private fun frameWithPayload(payload: ByteArray): ByteArray {
         val body = byteArrayOf(payload.size.toByte(), 0x10, 0, 0x06, 0) + payload
         val checksum = body.sumOf { it.toInt() and 0xff }.inv() and 0xffff
         return byteArrayOf(0x55, 0xaa.toByte()) + body +
